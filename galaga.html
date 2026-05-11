@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<title>小蜜蜂 Galaga</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #000;
+    height: 100%;
+    overflow: hidden;
+    font-family: "Microsoft JhengHei", "PingFang TC", sans-serif;
+    color: #fff;
+  }
+  #wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    flex-direction: column;
+  }
+  canvas {
+    background: #000;
+    border: 2px solid #2a2a4a;
+    box-shadow: 0 0 30px #4444ff66;
+    image-rendering: pixelated;
+    display: block;
+  }
+  #info {
+    color: #aaa;
+    font-size: 13px;
+    margin-top: 8px;
+    letter-spacing: 1px;
+  }
+  #overlay {
+    position: absolute;
+    color: #fff;
+    text-align: center;
+    text-shadow: 0 0 8px #4af;
+    pointer-events: none;
+    width: 100%;
+    top: 40%;
+  }
+  #overlay h1 { font-size: 42px; margin: 0 0 10px; color: #ffd400; }
+  #overlay p  { font-size: 18px; margin: 4px 0; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="640"></canvas>
+  <div id="info">← → 或 A/D 移動 ・ 空白鍵 / ↑ 射擊 ・ P 暫停 ・ R 重新開始</div>
+</div>
+<div id="overlay">
+  <h1 id="title">小 蜜 蜂</h1>
+  <p id="subtitle">按 空白鍵 開始</p>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const overlay = document.getElementById('overlay');
+  const title = document.getElementById('title');
+  const subtitle = document.getElementById('subtitle');
+
+  // ---------- 輸入 ----------
+  const keys = {};
+  addEventListener('keydown', e => {
+    keys[e.code] = true;
+    if (['Space','ArrowUp','ArrowLeft','ArrowRight','ArrowDown'].includes(e.code)) e.preventDefault();
+    if (state === 'menu' && e.code === 'Space') startGame();
+    if (state === 'gameover' && e.code === 'KeyR') startGame();
+    if (state === 'win' && e.code === 'KeyR') startGame();
+    if (e.code === 'KeyP' && (state === 'play' || state === 'pause')) {
+      state = state === 'play' ? 'pause' : 'play';
+      showOverlay(state === 'pause' ? '暫 停' : '', state === 'pause' ? '按 P 繼續' : '');
+    }
+  });
+  addEventListener('keyup', e => { keys[e.code] = false; });
+
+  // ---------- 星空背景 ----------
+  const stars = Array.from({length: 80}, () => ({
+    x: Math.random()*W,
+    y: Math.random()*H,
+    s: Math.random()*1.6 + 0.3,
+    v: Math.random()*1.5 + 0.4
+  }));
+  function drawStars() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0,0,W,H);
+    for (const s of stars) {
+      s.y += s.v;
+      if (s.y > H) { s.y = 0; s.x = Math.random()*W; }
+      ctx.fillStyle = `rgba(255,255,255,${0.4 + s.s*0.3})`;
+      ctx.fillRect(s.x, s.y, s.s, s.s);
+    }
+  }
+
+  // ---------- 玩家 ----------
+  const player = {
+    x: W/2, y: H - 60, w: 32, h: 24,
+    speed: 4.5, cooldown: 0, lives: 3, invuln: 0
+  };
+  function drawPlayer() {
+    if (player.invuln > 0 && Math.floor(player.invuln/4)%2) return;
+    const x = player.x, y = player.y;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(x-2, y-12, 4, 12);            // 機頭
+    ctx.fillStyle = '#00d0ff';
+    ctx.fillRect(x-14, y-4, 28, 8);            // 機身
+    ctx.fillRect(x-6, y-8, 12, 4);             // 駕駛艙
+    ctx.fillStyle = '#0080ff';
+    ctx.fillRect(x-16, y+2, 4, 6);
+    ctx.fillRect(x+12, y+2, 4, 6);
+    ctx.fillStyle = '#ffaa00';
+    if ((tick>>2)&1) ctx.fillRect(x-2, y+8, 4, 6); // 噴射火焰
+  }
+
+  // ---------- 子彈 ----------
+  const bullets = [];
+  const enemyBullets = [];
+
+  // ---------- 敵人 ----------
+  // type: 0 黃蜂兵, 1 紅蜂, 2 蜂后 (中央寬大)
+  const enemies = [];
+  let formationOffsetX = 0;
+  let formationDir = 1;
+  const FORM_COLS = 10;
+  const FORM_ROWS = 5;
+  const CELL_W = 36, CELL_H = 32;
+  const FORM_TOP = 70;
+
+  function spawnFormation(level) {
+    enemies.length = 0;
+    const startX = (W - (FORM_COLS-1)*CELL_W) / 2;
+    for (let r = 0; r < FORM_ROWS; r++) {
+      for (let c = 0; c < FORM_COLS; c++) {
+        let type = 0;
+        if (r === 0) type = 2;
+        else if (r <= 2) type = 1;
+        enemies.push({
+          col: c, row: r,
+          baseX: startX + c*CELL_W,
+          baseY: FORM_TOP + r*CELL_H,
+          x: startX + c*CELL_W,
+          y: -50 - r*30 - c*5,           // 從上方滑入
+          w: 24, h: 20,
+          type,
+          state: 'enter',                 // enter / formation / dive
+          t: 0,
+          path: null,
+          hp: type === 2 ? 2 : 1,
+          fireCd: 60 + Math.random()*180 + level*5
+        });
+      }
+    }
+  }
+
+  function drawEnemy(e) {
+    const x = e.x, y = e.y;
+    if (e.type === 0) {
+      ctx.fillStyle = '#ffd400';
+      ctx.fillRect(x-10, y-6, 20, 12);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(x-8, y-4, 4, 3);
+      ctx.fillRect(x+4, y-4, 4, 3);
+      ctx.fillStyle = '#ffaa00';
+      ctx.fillRect(x-12, y-2, 4, 6);
+      ctx.fillRect(x+8, y-2, 4, 6);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(x-2, y+4, 4, 2);
+    } else if (e.type === 1) {
+      ctx.fillStyle = '#ff3060';
+      ctx.fillRect(x-11, y-7, 22, 14);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(x-7, y-4, 3, 3);
+      ctx.fillRect(x+4, y-4, 3, 3);
+      ctx.fillStyle = '#b00030';
+      ctx.fillRect(x-13, y-3, 3, 7);
+      ctx.fillRect(x+10, y-3, 3, 7);
+    } else {
+      ctx.fillStyle = '#60ff80';
+      ctx.fillRect(x-13, y-8, 26, 16);
+      ctx.fillStyle = '#000';
+      ctx.fillRect(x-8, y-5, 4, 4);
+      ctx.fillRect(x+4, y-5, 4, 4);
+      ctx.fillStyle = '#20b040';
+      ctx.fillRect(x-15, y-4, 3, 9);
+      ctx.fillRect(x+12, y-4, 3, 9);
+      ctx.fillStyle = '#ffd400';
+      ctx.fillRect(x-3, y+5, 6, 2);
+    }
+  }
+
+  // ---------- 爆炸 ----------
+  const explosions = [];
+  function makeExplosion(x, y, color='#ffaa00') {
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random()*Math.PI*2;
+      const s = Math.random()*3 + 1;
+      explosions.push({
+        x, y,
+        vx: Math.cos(a)*s,
+        vy: Math.sin(a)*s,
+        life: 24 + Math.random()*10,
+        color
+      });
+    }
+  }
+
+  // ---------- 遊戲狀態 ----------
+  let state = 'menu';    // menu / play / pause / gameover / win
+  let score = 0;
+  let high = +localStorage.getItem('galagaHigh') || 0;
+  let level = 1;
+  let tick = 0;
+  let diveTimer = 0;
+
+  function showOverlay(t, s) {
+    if (!t && !s) { overlay.classList.add('hidden'); return; }
+    overlay.classList.remove('hidden');
+    title.textContent = t;
+    subtitle.textContent = s;
+  }
+
+  function startGame() {
+    score = 0; level = 1; player.lives = 3;
+    player.x = W/2; player.invuln = 60;
+    bullets.length = 0; enemyBullets.length = 0; explosions.length = 0;
+    spawnFormation(level);
+    state = 'play';
+    showOverlay('', '');
+  }
+
+  function nextLevel() {
+    level++;
+    player.invuln = 60;
+    bullets.length = 0; enemyBullets.length = 0;
+    spawnFormation(level);
+  }
+
+  // ---------- 邏輯更新 ----------
+  function update() {
+    tick++;
+
+    // 玩家移動
+    if (keys['ArrowLeft'] || keys['KeyA']) player.x -= player.speed;
+    if (keys['ArrowRight'] || keys['KeyD']) player.x += player.speed;
+    player.x = Math.max(20, Math.min(W-20, player.x));
+    if (player.invuln > 0) player.invuln--;
+
+    // 射擊
+    if (player.cooldown > 0) player.cooldown--;
+    if ((keys['Space'] || keys['ArrowUp']) && player.cooldown === 0) {
+      bullets.push({x: player.x, y: player.y - 14, vy: -8});
+      player.cooldown = 12;
+    }
+
+    // 玩家子彈
+    for (let i = bullets.length-1; i >= 0; i--) {
+      const b = bullets[i];
+      b.y += b.vy;
+      if (b.y < -10) bullets.splice(i, 1);
+    }
+
+    // 敵人陣型左右擺動
+    formationOffsetX += formationDir * 0.4;
+    if (formationOffsetX > 18) formationDir = -1;
+    if (formationOffsetX < -18) formationDir = 1;
+
+    // 敵人邏輯
+    let formationCount = 0;
+    for (const e of enemies) {
+      e.t++;
+      if (e.state === 'enter') {
+        const tx = e.baseX + formationOffsetX;
+        const ty = e.baseY;
+        e.x += (tx - e.x) * 0.05;
+        e.y += (ty - e.y) * 0.05;
+        if (Math.abs(e.x - tx) < 1 && Math.abs(e.y - ty) < 1) {
+          e.state = 'formation';
+        }
+      } else if (e.state === 'formation') {
+        e.x = e.baseX + formationOffsetX;
+        e.y = e.baseY + Math.sin((tick + e.col*8)*0.05)*2;
+        formationCount++;
+        // 隨機射擊
+        e.fireCd--;
+        if (e.fireCd <= 0 && Math.random() < 0.02) {
+          const dx = player.x - e.x;
+          const dy = player.y - e.y;
+          const d = Math.hypot(dx, dy) || 1;
+          enemyBullets.push({x: e.x, y: e.y+8, vx: dx/d*3, vy: dy/d*3});
+          e.fireCd = 120 + Math.random()*180;
+        }
+      } else if (e.state === 'dive') {
+        // 沿曲線俯衝
+        const p = e.path;
+        p.t += 0.012 + level*0.001;
+        if (p.t >= 1.2) {
+          // 從上方回到陣型
+          e.y = -30;
+          e.state = 'enter';
+        } else {
+          // 二次貝茲曲線俯衝再回繞
+          const t = p.t;
+          const cx = p.startX + (player.x - p.startX) * t;
+          const cy = p.startY + (H + 60) * t * (1 - t*0.3);
+          e.x = cx + Math.sin(t*Math.PI*2) * p.swing;
+          e.y = cy;
+          // 俯衝中也會偶爾開火
+          if (Math.random() < 0.01) {
+            enemyBullets.push({x: e.x, y: e.y+8, vx: 0, vy: 3.5});
+          }
+        }
+      }
+    }
+
+    // 觸發俯衝
+    diveTimer--;
+    if (diveTimer <= 0 && state === 'play') {
+      const candidates = enemies.filter(e => e.state === 'formation');
+      const diveCount = Math.min(1 + Math.floor(level/2), 3);
+      for (let i = 0; i < diveCount; i++) {
+        if (candidates.length === 0) break;
+        const idx = Math.floor(Math.random()*candidates.length);
+        const e = candidates.splice(idx, 1)[0];
+        e.state = 'dive';
+        e.path = {t: 0, startX: e.x, startY: e.y, swing: (Math.random()*2-1)*40};
+      }
+      diveTimer = Math.max(40, 120 - level*8);
+    }
+
+    // 敵彈
+    for (let i = enemyBullets.length-1; i >= 0; i--) {
+      const b = enemyBullets[i];
+      b.x += b.vx; b.y += b.vy;
+      if (b.y > H+10 || b.x < -10 || b.x > W+10) enemyBullets.splice(i, 1);
+    }
+
+    // 碰撞：玩家子彈 vs 敵人
+    for (let i = bullets.length-1; i >= 0; i--) {
+      const b = bullets[i];
+      for (let j = enemies.length-1; j >= 0; j--) {
+        const e = enemies[j];
+        if (b.x > e.x-12 && b.x < e.x+12 && b.y > e.y-10 && b.y < e.y+10) {
+          bullets.splice(i, 1);
+          e.hp--;
+          if (e.hp <= 0) {
+            makeExplosion(e.x, e.y, e.type===2 ? '#60ff80' : e.type===1 ? '#ff3060' : '#ffd400');
+            score += e.type===2 ? 150 : e.type===1 ? 80 : 50;
+            if (e.state === 'dive') score += 50; // 俯衝額外加分
+            enemies.splice(j, 1);
+          } else {
+            makeExplosion(b.x, b.y, '#ffffff');
+          }
+          break;
+        }
+      }
+    }
+
+    // 碰撞：敵彈/敵機 vs 玩家
+    if (player.invuln === 0) {
+      for (let i = enemyBullets.length-1; i >= 0; i--) {
+        const b = enemyBullets[i];
+        if (Math.abs(b.x - player.x) < 12 && Math.abs(b.y - player.y) < 10) {
+          enemyBullets.splice(i, 1);
+          hitPlayer();
+          break;
+        }
+      }
+      for (const e of enemies) {
+        if (Math.abs(e.x - player.x) < 18 && Math.abs(e.y - player.y) < 16) {
+          makeExplosion(e.x, e.y, '#ff8000');
+          e.hp = 0;
+          enemies.splice(enemies.indexOf(e), 1);
+          hitPlayer();
+          break;
+        }
+      }
+    }
+
+    // 爆炸粒子
+    for (let i = explosions.length-1; i >= 0; i--) {
+      const p = explosions[i];
+      p.x += p.vx; p.y += p.vy;
+      p.vx *= 0.95; p.vy *= 0.95;
+      p.life--;
+      if (p.life <= 0) explosions.splice(i, 1);
+    }
+
+    // 過關
+    if (enemies.length === 0) {
+      nextLevel();
+    }
+
+    // 高分
+    if (score > high) {
+      high = score;
+      localStorage.setItem('galagaHigh', high);
+    }
+  }
+
+  function hitPlayer() {
+    makeExplosion(player.x, player.y, '#00d0ff');
+    player.lives--;
+    player.invuln = 90;
+    player.x = W/2;
+    if (player.lives <= 0) {
+      state = 'gameover';
+      showOverlay('GAME OVER', `得分 ${score}　按 R 重新開始`);
+    }
+  }
+
+  // ---------- 繪製 ----------
+  function drawHUD() {
+    ctx.fillStyle = '#fff';
+    ctx.font = '14px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`分數 ${score}`, 10, 20);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd400';
+    ctx.fillText(`最高 ${high}`, W/2, 20);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`關卡 ${level}`, W-10, 20);
+
+    // 生命圖示
+    for (let i = 0; i < player.lives - 1; i++) {
+      const lx = 14 + i*22, ly = H - 14;
+      ctx.fillStyle = '#00d0ff';
+      ctx.fillRect(lx-8, ly-2, 16, 5);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(lx-1, ly-7, 2, 5);
+    }
+  }
+
+  function draw() {
+    drawStars();
+
+    // 子彈
+    ctx.fillStyle = '#fff';
+    for (const b of bullets) ctx.fillRect(b.x-1, b.y-6, 2, 10);
+    ctx.fillStyle = '#ff6060';
+    for (const b of enemyBullets) ctx.fillRect(b.x-2, b.y-4, 4, 8);
+
+    // 敵人
+    for (const e of enemies) drawEnemy(e);
+
+    // 玩家
+    if (state !== 'gameover') drawPlayer();
+
+    // 爆炸
+    for (const p of explosions) {
+      ctx.fillStyle = p.color;
+      const s = Math.max(1, p.life/8);
+      ctx.fillRect(p.x-s/2, p.y-s/2, s, s);
+    }
+
+    drawHUD();
+  }
+
+  // ---------- 主迴圈 ----------
+  function loop() {
+    if (state === 'play') update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  showOverlay('小 蜜 蜂', '按 空白鍵 開始');
+  loop();
+})();
+</script>
+</body>
+</html>
